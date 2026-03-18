@@ -1,0 +1,176 @@
+---
+title: "Análisis de Nulidades emitidas por el TFA"
+author: "Coordinación de sistematización, estadística y optimización de procesos -
+  CSEP"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+
+```{r librerias, warning=FALSE, include=FALSE}
+
+# ============================================================================
+# BLOQUE 0: CARGAR LIBRERÍAS
+# ============================================================================
+
+library(tidyverse)
+library(readxl)
+library(knitr)
+library(httr)
+library(jsonlite)
+library(kableExtra)
+library(gridExtra)
+library(janitor)
+library(grid)
+
+```
+
+
+```{r ollama, message=FALSE, echo=FALSE , include=FALSE}
+# ============================================================================
+# BLOQUE 1: VERIFICAR CONEXIÓN CON OLLAMA
+# ============================================================================
+# Configuración
+OLLAMA_URL <- "http://localhost:11434/api/generate"
+# MODELO <- "deepseek-r1:7b"
+# MODELO <- "mistral:latest"
+MODELO <- "llama3:latest"
+# MODELO <- "llama3.1:latest" # 20Gb RAM recomendado
+
+#' Verificar conexión con Ollama
+#' 
+#' @description Verifica que Ollama esté corriendo y el modelo disponible
+#' @return Logical TRUE si todo está correcto, FALSE en caso contrario
+
+verificar_ollama <- function() {
+  tryCatch({
+    # Verificar servidor
+    respuesta <- GET("http://localhost:11434/api/tags", timeout(3))
+    
+    if (respuesta$status_code == 200) {
+      cat("✅ Servidor Ollama OK\n")
+      
+      # Verificar modelo
+      contenido <- content(respuesta, "text", encoding = "UTF-8")
+      datos <- fromJSON(contenido)
+      
+      # Extraer nombres de modelos
+      modelos_disponibles <- datos$models$name
+      
+      if (any(grepl(MODELO, modelos_disponibles, fixed = TRUE))) {
+        cat("✅ Modelo", MODELO, "disponible\n")
+        return(TRUE)
+      } else {
+        cat("❌ Modelo", MODELO, "no encontrado en Ollama\n")
+        cat("Modelos disponibles:\n")
+        print(modelos_disponibles)
+        return(FALSE)
+      }
+    } else {
+      cat("❌ Error en la respuesta del servidor. Código:", respuesta$status_code, "\n")
+      return(FALSE)
+    }
+    
+  }, error = function(e) {
+    cat("❌ No se pudo conectar a Ollama\n")
+    cat("   Error:", e$message, "\n")
+    cat("   Asegúrate de que Ollama esté corriendo en http://localhost:11434\n")
+    return(FALSE)
+  })
+}
+
+# Instruccion
+verificar_ollama()
+
+```
+
+
+```{r datos, echo=FALSE}
+# ============================================================================
+# BLOQUE 2: CARGAR Y LIMPIEZA DE DATOS 
+# ============================================================================
+# Cargar datos desde Excel
+
+#TFA <- read_excel("datos/1) BD TFA (EXPEDIENTES) GENERAL.xlsx", sheet = "2)RECURSO-PEDIDO")
+#RAA <- read_excel("datos/RAA INFRACCIONES NULIDAD.xlsx", sheet = "RAA")
+
+#Guardar datos limpios
+# saveRDS(TFA, "datos/TFA.feather")
+# saveRDS(RAA, "datos/RAA.feather")
+
+# Cargar datos limpios
+TFA <- readRDS("datos/TFA.feather")
+RAA <- readRDS("datos/RAA.feather")
+
+```
+
+```{r analisis, message=FALSE,echo=FALSE}
+# ============================================================================
+# BLOQUE 3: ANÁLISIS DE NULIDADES
+# ============================================================================
+
+# Data filtrada
+TFA_FILTER <- TFA %>% 
+  mutate_if(is.character, function(x){toupper(x)}) %>%
+  mutate(SENTIDO = case_when(
+    str_detect(`SENTIDO DE LA RESOLUCION`,"NULIDAD") ~ "NULIDAD",
+    TRUE ~ "OTRO"),
+    ANHO = year(`FECHA DE RESOLUCIÓN`)) %>%
+  filter(!is.na(`RESOLUCION TFA`),
+         !str_detect(`RESOLUCION TFA`,"PROVE|NO APLICA"),
+         str_detect(ESTADO,"ATENDIDO|DEVUELTO"))
+
+
+#Visualizar en un solo cuadro , a la derecha el pie y a las izquiera la tabla
+
+
+#Gráfico de pie sobre la nulidad
+pie_nulidad <- TFA_FILTER %>%
+  group_by(SENTIDO) %>%
+  summarise(Cantidad = n_distinct(`RESOLUCION TFA`, na.rm = TRUE)) %>%
+  mutate(Porcentaje = Cantidad / sum(Cantidad),
+         Etiqueta = paste0(round(Porcentaje * 100, 1), "%")) %>%
+  ggplot(aes(x = "", y = Cantidad, fill = SENTIDO)) +
+  geom_bar(stat = "identity", width = 1, color = "white") +
+  geom_text(aes(label = Etiqueta),
+            position = position_stack(vjust = 0.5),
+            color = "white",
+            size = 5) +
+  coord_polar(theta = "y") +
+  labs(title = "Distribución de sentidos en Resoluciones TFA",
+       fill = "Sentido") +
+  theme_void() +
+  theme(legend.position = "right") +
+  scale_fill_manual(values = c("NULIDAD" = "tomato", "OTRO" = "steelblue"))
+  
+#tabla de resoluciones de nulidad por año
+
+year_nulidad <- TFA_FILTER %>%
+  group_by(ANHO, SENTIDO) %>%
+  summarise(RESOLUCIONES = n_distinct(`RESOLUCION TFA`, na.rm = TRUE)) %>%
+  pivot_wider(names_from = SENTIDO, values_from = RESOLUCIONES, values_fill = 0) %>%
+  mutate(TOTAL = NULIDAD + OTRO,
+         PCTJE = paste0(round(NULIDAD/TOTAL * 100, digits = 2),"%")) %>%
+  adorn_totals("row") %>%
+  tableGrob(theme = ttheme_minimal(
+    base_size = 10,
+    colhead = list(
+      fg_params = list(fontface = "bold"),
+      bg_params = list(fill = "lightgray"),
+      padding = unit(c(2, 3), "mm"))))
+  
+
+# Mostar ambos gráficos juntos separacion entre ellos
+
+grid.arrange(pie_nulidad, nullGrob() ,year_nulidad , ncol = 3, widths = c(1.3,0.2,1.1), 
+             bottom = textGrob("Fuente: Base de datos TFA & RUIAS \n Elaboración: CSEP",
+                               gp = gpar(fontsize = 10, fontface = "italic")))
+ 
+
+```
+
+
+
+
+
+
